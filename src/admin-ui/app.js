@@ -94,6 +94,7 @@ async function render(page) {
   if (page === 'usage') return renderUsage(m);
   if (page === 'mcp') return renderMcp(m);
   if (page === 'playground') return renderPlayground(m);
+  if (page === 'prompts') return renderPrompts(m);
   if (page === 'docs') return renderDocs(m);
   if (page === 'settings') return renderSettings(m);
 }
@@ -1918,6 +1919,245 @@ function copyDoc(id) {
     const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta);
     ta.select(); document.execCommand('copy'); ta.remove(); toast('已复制到剪贴板');
   });
+}
+
+// ---------- 接入话术（复制即用，地址按当前访问地址自动填充） ----------
+async function renderPrompts(m) {
+  const [d, accounts, virtuals] = await Promise.all([api('/docs'), api('/accounts'), api('/virtual-models')]);
+  const base = d.base;
+  const hasAgentMain = virtuals.some(v => v.public_name === 'agent-main' && v.enabled);
+  const model = hasAgentMain ? 'agent-main' : d.sampleModel;
+
+  // 池内现状
+  const byProv = {};
+  for (const a of accounts) {
+    const k = a.provider_id;
+    byProv[k] = byProv[k] || { count: 0, models: 0, active: 0, other: [] };
+    byProv[k].count++;
+    byProv[k].models += a.model_count || 0;
+    if (a.status === 'active' && a.enabled) byProv[k].active++; else byProv[k].other.push(a.status);
+  }
+  const poolRows = Object.entries(byProv).map(([p, v]) =>
+    `<tr><td class="mono">${esc(p)}</td><td>${v.count}</td><td>${v.active}</td><td>${v.models}</td><td class="muted">${esc(v.other.join('/') || '—')}</td></tr>`
+  ).join('') || '<tr><td colspan="5" class="muted">池内还没有账号</td></tr>';
+
+  const pClient = `【任务】把本机 Agent 工具接到云端模型网关，统一使用模型 ${model}。
+【网关】${base}
+【我的专用 Key】<KEY>   （由网关管理员分配；只放行 ${model}）
+【协议】OpenAI 兼容 /v1/*、Anthropic 兼容 /v1/messages、MCP /mcp，均需请求头 Authorization: Bearer <KEY>
+
+=== Claude Code ===
+编辑用户级 settings.json（%USERPROFILE%\\.claude\\settings.json 或 ~/.claude/settings.json），在 env 中加：
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "${base}",
+    "ANTHROPIC_AUTH_TOKEN": "<KEY>",
+    "ANTHROPIC_MODEL": "${model}"
+  }
+}
+注意：ANTHROPIC_MODEL 必须显式写，否则 Claude Code 会发 claude-sonnet-4-5 之类网关没有的模型名，直接 404。
+
+=== Codex CLI ===
+编辑 %USERPROFILE%\\.codex\\config.toml：
+model_provider = "modelwharf"
+model = "${model}"
+
+[model_providers.modelwharf]
+name = "modelwharf"
+base_url = "${base}/v1"
+env_key = "MODELWHARF_API_KEY"
+然后设置用户环境变量 MODELWHARF_API_KEY = <KEY>，新开终端运行 codex。
+
+=== WorkBuddy / Cursor / Cline 等 ===
+自定义模型：接口地址 ${base}/v1，API Key <KEY>，模型名 ${model}，勾选「工具调用」。
+若客户端要求完整路径则填 ${base}/v1/chat/completions。
+
+=== MCP 客户端 ===
+URL: ${base}/mcp
+Header: Authorization: Bearer <KEY>
+
+=== 验证（三步，全过才算接好）===
+1) GET ${base}/v1/models 带 Bearer <KEY>，应返回 200 和模型列表
+2) POST ${base}/v1/chat/completions body {"model":"${model}","messages":[{"role":"user","content":"只回复OK"}],"max_tokens":16}，应 200 且有内容
+3) 启动对应工具发一句「只回复OK」
+
+=== 排错 ===
+连接超时/拒绝 → 服务器安全组或防火墙未放行 8317
+401 invalid api key → Key 有首尾空格、被停用或已删除
+403 model not allowed → 该 Key 的白名单不含所请求模型，只能用 ${model}
+404 model not found → 模型名写错，或 agent-main 未创建
+503 no healthy account → 服务器侧账号池全部冷却/失效，联系管理员
+423 locked → 你访问的是管理后台登录，客户端不需要访问 /admin
+
+=== 禁止 ===
+不要访问 ${base}/admin 管理后台；不要把 Key 写进 git 仓库；不要自行申请 Key。`;
+
+  const pContribute = `【任务】把本机（或本网段）可用的 Trae / WorkBuddy 账号额度加入云端代理池，作为数据源，而不是消费方。
+【云端】${base}
+【后台密码】<ADMIN_PWD>   ← 仅账号所有者本人在可信机器上执行
+
+【重要前提】网关无法远程读取你本机的 Trae/WorkBuddy 本地凭证。import-local-all 只扫网关所在机器的文件系统。
+所以必须由凭证所有者导出后 POST 到云端 /admin/api/accounts。
+
+=== 第 0 步：登录云端后台 ===
+POST ${base}/admin/api/login
+{"password":"<ADMIN_PWD>"}
+→ 返回 token，后续所有 /admin 请求带 Authorization: Bearer <token>
+
+=== Trae ===
+本机凭证：%APPDATA%\\Trae CN\\User\\globalStorage\\storage.json
+字段：iCubeAuthInfo://icube.cloudide（AES-128-CBC 加密，网关内置解密，但只在网关本机有效）
+远端做法：由用户提供三项明文凭证（token / refreshToken / userId），然后：
+POST ${base}/admin/api/accounts
+{
+  "provider_id": "trae",
+  "name": "<主机标识>-trae",
+  "credentials": { "token": "<accessToken>", "refreshToken": "<refreshToken>", "userId": "<uid>", "region": "cn" },
+  "priority": 20,
+  "max_concurrency": 3
+}
+
+=== WorkBuddy ===
+本机凭证是 {"$wbEncrypted":1,...} 加密信封，网关不解密，扫描器永久排除——这是预期行为，不要反复重扫。
+做法 A（推荐，OAuth 设备码）：
+1) POST ${base}/admin/api/providers/workbuddy/oauth/start
+   → {"state":"<uuid>","authUrl":"https://copilot.tencent.com/login?platform=CLI&state=<uuid>"}
+2) 把 authUrl 交给用户，用 WorkBuddy 账号登录并确认设备码；不要自行打开或改写 URL 参数
+3) 轮询 POST ${base}/admin/api/providers/workbuddy/oauth/poll，body {"state":"<state>"}
+   每 3 秒一次，最多 5 分钟；pending=false 且 account_id 存在即成功
+做法 B（OAuth 不可用时抓包）：
+1) 浏览器打开 https://copilot.tencent.com 登录
+2) F12 → Network → 任一请求 → Request Headers 复制 Authorization: Bearer <token>，可选 X-Device-Token
+3) POST ${base}/admin/api/accounts
+   {"provider_id":"workbuddy","name":"<主机标识>-wb",
+    "credentials":{"token":"<token>","deviceToken":"<可选>","userId":"<可选>","region":"cn"},
+    "priority":30,"max_concurrency":3}
+
+=== 完成后统一验证 ===
+1) POST ${base}/admin/api/refresh-models-all
+2) GET ${base}/admin/api/accounts → 新账号 status=active、model_count > 0
+3) POST ${base}/v1/chat/completions 用 ${model} 发最小请求 → 200
+
+=== 账号状态判读 ===
+active=可用 / cooling=临时冷却（30s~10min 自动恢复）/ banned=额度耗尽(14018) / invalid=凭证失效需重授权
+
+=== 三条硬约束（务必遵守）===
+1) 同一账号的 refreshToken 只能有一处持有：导入云端后必须停用源端同账号，否则两端轮流刷新互相顶掉，最终 invalid。
+2) 复制凭证不增加额度：额度随账号走，不随副本走。容量 = 各独立账号额度之和。
+3) 签到是每日一次的幂等小额补给，不能实现「无限 token」。
+
+【禁止】不打印完整 token；不修改 src 代码；不把凭证发往第三方。`;
+
+  const pIssueKey = `【任务】给一台新客户端主机发一个只能调用 ${model} 的 Key。
+【云端】${base}
+【后台密码】<ADMIN_PWD>
+
+1) POST ${base}/admin/api/login {"password":"<ADMIN_PWD>"} → 取 token
+2) POST ${base}/admin/api/apikeys
+   {"name":"<主机标识，如 office-pc-03>","allowed_models":"${model}","rpm_limit":0,"daily_limit":0}
+   → 返回 {"ok":true,"id":<数字>,"key":"wh-..."}
+3) 只把 wh- 开头的 Key 交给该主机所有者（完整 Key 只在创建时返回一次）
+
+【注意】
+- allowed_models 必须写成 "${model}"（逗号分隔多个），不要用 "*"（否则等于全模型放行）
+- rpm_limit / daily_limit 在当前版本不生效，不要把它们当安全边界；真正的控制是 allowed_models
+- Key 丢失：DELETE ${base}/admin/api/apikeys/<id> 后重新创建
+
+【交互式自助】让主机所有者自己登录 ${base}/admin → API Keys 页 → 新建，比手工调 API 更不容易出错。`;
+
+  const pAgentMain = `【任务】创建/更新统一入口 ${model}，实现跨平台自动故障转移。
+【前置】GET ${base}/admin/api/virtual-models/targets → 拿到可用的 provider_id + public_name（多账号平台会带 模型@账号别名）
+
+【创建】POST ${base}/admin/api/virtual-models
+{
+  "public_name": "${model}",
+  "strategy": "priority",
+  "targets": [
+    {"provider_id":"trae","public_name":"glm-5.3","priority":10},
+    {"provider_id":"workbuddy","public_name":"glm-5.3","priority":20},
+    {"provider_id":"deepseek","public_name":"deepseek-chat","priority":90}
+  ]
+}
+【排序原则】免费额度在前（priority 小），付费官方 Key 兜底在后。
+【策略】priority 严格顺序 / weighted 按权重随机 / least_conn 并发最少
+【验证】用 ${model} 发一次最小请求返回 200；再把主账号临时停用，确认自动切到下一个 target
+【边界】只在上游尚未输出前切换；流式输出一旦开始，中断不会自动重放`;
+
+  const pSecurity = `【登录锁定机制（本网关已启用）】
+- 同一来源 IP 连续输错管理密码 3 次 → 该 IP 永久锁定，返回 423
+- 锁定后即使输入正确密码也拒绝，且重启网关不失效（记录写库）
+- 解锁（在服务器项目目录执行）：
+  node scripts/unlock-admin.js --list          查看锁定记录
+  node scripts/unlock-admin.js 1.2.3.4         解锁指定 IP
+  node scripts/unlock-admin.js                 清空全部记录
+- 注意：按 IP 锁定，NAT 共享出口下可能连带锁定同网段他人；如有人被误锁，用上面第二条解开
+
+【部署安全边界】
+- 已有 ≥1 个 API Key 才算关闭「开放模式」；一个 Key 都没有时网关对任何请求开放，务必先建 Key
+- 不要把 data/wharf.db 共享或拷给其他主机，里面是明文 token
+- 明文 HTTP 只适合可信内网；跨不可信网络请加 HTTPS 反向代理
+- /admin 不建议直接暴露公网；至少收敛安全组来源 IP`;
+
+  m.innerHTML = `
+  ${pageHead('接入话术', '复制即用 · 地址按你当前访问的地址自动填充 · 已实测验证')}
+  ${d.openGateway ? `<div class="aiex" style="margin-bottom:14px;border-color:#f59e0b"><b>⚠ 当前处于开放模式：</b>还没有创建任何 API Key，任何能访问本机端口的人都能调用全部模型。请先到「API Keys」页创建一个 Key。</div>` : ''}
+  <div class="card">
+    <h4 style="font-size:13.5px;margin-bottom:10px">当前代理池</h4>
+    <div class="kv" style="margin-bottom:12px">
+      <span class="muted">网关地址</span><span class="mono">${esc(base)}</span>
+      <span class="muted">统一入口</span><span class="mono">${esc(model)}${hasAgentMain ? '' : '（尚未创建，见下方话术 D）'}</span>
+      <span class="muted">可用模型</span><span class="mono">${d.modelCount} 个 / 统一模型 ${d.virtualCount} 个</span>
+    </div>
+    <table>
+      <tr><th>平台</th><th>账号数</th><th>可用</th><th>模型数</th><th>其他状态</th></tr>
+      ${poolRows}
+    </table>
+  </div>
+
+  <div class="card">
+    <h4 style="font-size:13.5px;margin-bottom:6px">A · 客户端接入（把这段发给任意主机的 Agent）</h4>
+    <p class="muted" style="font-size:12px;margin-bottom:10px">让其他主机<b>使用</b>本代理池。只需网络可达 + 一个 Key。</p>
+    <div class="copypre"><pre class="mono" id="prClient" style="white-space:pre-wrap;max-height:420px">${esc(pClient)}</pre>
+    <button class="small ghost copybtn" onclick="copyDoc('prClient')">复制</button></div>
+  </div>
+
+  <div class="card">
+    <h4 style="font-size:13.5px;margin-bottom:6px">B · 账号贡献（把这段发给要贡献额度的主机）</h4>
+    <p class="muted" style="font-size:12px;margin-bottom:10px">让其他主机把自己的 Trae / WorkBuddy 账号<b>加入</b>代理池。凭证只能由所有者导出，网关无法远程扫描。</p>
+    <div class="copypre"><pre class="mono" id="prContribute" style="white-space:pre-wrap;max-height:460px">${esc(pContribute)}</pre>
+    <button class="small ghost copybtn" onclick="copyDoc('prContribute')">复制</button></div>
+  </div>
+
+  <div class="docgrid">
+    <div class="doccard">
+      <h4>C · 给新主机发 Key</h4>
+      <div class="copypre"><pre class="mono" id="prKey" style="white-space:pre-wrap;max-height:300px">${esc(pIssueKey)}</pre>
+      <button class="small ghost copybtn" onclick="copyDoc('prKey')">复制</button></div>
+    </div>
+    <div class="doccard">
+      <h4>D · 创建统一入口 ${esc(model)}</h4>
+      <div class="copypre"><pre class="mono" id="prAgent" style="white-space:pre-wrap;max-height:300px">${esc(pAgentMain)}</pre>
+      <button class="small ghost copybtn" onclick="copyDoc('prAgent')">复制</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h4 style="font-size:13.5px;margin-bottom:8px">E · 登录锁定与安全边界</h4>
+    <div class="copypre"><pre class="mono" id="prSec" style="white-space:pre-wrap;max-height:320px">${esc(pSecurity)}</pre>
+    <button class="small ghost copybtn" onclick="copyDoc('prSec')">复制</button></div>
+  </div>
+
+  <div class="card">
+    <h4 style="font-size:13.5px;margin-bottom:10px">F · 实测结论（2026-11-26）</h4>
+    <table>
+      <tr><td style="width:240px"><b>限定 Key 请求非白名单模型</b></td><td class="muted">403 model not allowed —— allowed_models 真实生效</td></tr>
+      <tr><td><b>限定 Key 请求 ${esc(model)}</b></td><td class="muted">200，正常返回内容</td></tr>
+      <tr><td><b>用网关 Key 访问 /admin</b></td><td class="muted">401，无法越权</td></tr>
+      <tr><td><b>管理登录连错 3 次</b></td><td class="muted">第 3 次返回 423 永久锁定；重启后仍锁定；脚本解锁后恢复 200</td></tr>
+      <tr><td><b>跨机复制 WorkBuddy 凭证</b></td><td class="muted">成功：status=active、17 个模型、端到端 200</td></tr>
+      <tr><td><b>自动签到</b></td><td class="muted">生效且幂等（重复调用返回「今日已签到」，gained=0）</td></tr>
+    </table>
+  </div>`;
 }
 
 // ---------- settings ----------

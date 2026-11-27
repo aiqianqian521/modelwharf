@@ -281,7 +281,7 @@ powershell -ExecutionPolicy Bypass -File scripts\register-dumate-sync.ps1 -Accou
 POST /admin/api/refresh-models-all
 
 # 生成给客户端用的 Key（可限制模型/频率/日额度）
-POST /admin/api/apikeys   body {"name":"claude-code","allowed_models":["glm-5.3"],"rpm_limit":60}
+POST /admin/api/apikeys   body {"name":"claude-code","allowed_models":"glm-5.3","rpm_limit":60}
 ```
 
 查看可用模型（带 Key 调）：
@@ -568,3 +568,35 @@ apiKey      = <第二台的Key>
 
 再把它的模型追加到 `agent-main` 的 targets 末尾（priority 最大），
 即可实现**跨主机兜底**：本机池子全失效时，自动落到另一台机器的额度。
+
+---
+
+## 13. 云端部署（公网服务器）
+
+局域网方案（第 12 章）之外，需要公网访问时把网关部署到云服务器。两份配套文档：
+
+| 文档 | 内容 |
+|---|---|
+| [`云服务器部署指南.md`](云服务器部署指南.md) | 分步部署：装 Node 22 → `npm ci` → 生成 `.env` → systemd 服务 → 健康检查。也可直接用 `deploy-cloud.sh` 一键完成 |
+| [`云端代理池接入与安全加固.md`](云端代理池接入与安全加固.md) | 多主机接入的三条链路（客户端接入 / 账号贡献 / 代码安全）实测结论，含 6 项加固动作与验收清单 |
+
+一键部署：
+
+```bash
+scp -r <本地项目目录>/* root@<SERVER_IP>:/opt/modelwharf/
+ssh root@<SERVER_IP>
+WH_ADMIN_PASSWORD='<强密码>' bash /opt/modelwharf/deploy-cloud.sh <SERVER_IP>
+```
+
+> `deploy-cloud.sh` 会自动：检查文件完整性 → 校验 Node ≥ 22 → 装编译工具链与依赖
+> （`better-sqlite3` 是原生模块，glibc 较老需本地编译）→ 原生模块加载自检 → 写 `.env`（600）→
+> 防火墙放行 → systemd 服务 → 轮询 `/health`。未给密码时随机生成 24 位并打印一次。
+
+**公网部署的安全底线**（详见第二份文档）：
+
+1. 部署完**先建至少一个 API Key**——一个 Key 都没有时网关对任何请求开放（匿名全开）。
+2. `/admin` 不要裸奔公网：安全组只放行运维 IP，或 Nginx 反代 + `allow`/`deny`。
+3. 登录失败 3 次按 IP 永久锁定（写库，重启不失效），误锁用 `node scripts/unlock-admin.js` 解锁。
+4. 跨不可信网络必须加 HTTPS 反代，否则 Bearer token 与上游凭证明文过网。
+5. `data/wharf.db` 含明文 token：权限收到 600，不要共享或拷给其他主机。
+6. 建议改非 root 用户运行（systemd 里 `User=modelwharf`）。

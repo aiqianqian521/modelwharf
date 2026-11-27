@@ -132,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File "<项目目录>\install-autostart.ps1"
 
 ```http
 POST /admin/api/apikeys
-{"name":"claude-code","allowed_models":["glm-5.3"],"rpm_limit":60,"daily_limit":2000}
+{"name":"claude-code","allowed_models":"glm-5.3","rpm_limit":60,"daily_limit":2000}
 ```
 
 返回的 `key` 形如 `wh-...`，交给目标客户端使用。

@@ -129,6 +129,13 @@ CREATE INDEX IF NOT EXISTS idx_usage_model ON usage(public_model);
 CREATE INDEX IF NOT EXISTS idx_usage_apikey ON usage(apikey_id);
 CREATE INDEX IF NOT EXISTS idx_checkin_ts ON checkin_log(ts);
 CREATE INDEX IF NOT EXISTS idx_model_accounts_account ON model_accounts(account_id);
+CREATE TABLE IF NOT EXISTS admin_login_fail (
+  ip TEXT PRIMARY KEY,            -- 来源 IP（去 ::ffff: 前缀）
+  fails INTEGER DEFAULT 0,        -- 累计失败次数
+  first_at INTEGER DEFAULT (unixepoch()),
+  last_at INTEGER,
+  locked_at INTEGER               -- 非空 = 已永久锁定，需脚本解锁
+);
 `);
 // migration: virtual_models.tags added in ui-redesign; older DBs lack the column
 try {

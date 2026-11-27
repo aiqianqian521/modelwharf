@@ -32,6 +32,30 @@ function aliasConflict(providerId, alias, excludeId) {
 
 // ---------- session auth ----------
 const sessions = new Map(); // token -> expiry
+
+// 登录暴破防护：同一来源 IP 连续失败 3 次即永久锁定（写库，重启/升级不失效）
+// 解锁：node scripts/unlock-admin.js [ip]   （不带 ip 则清空全部锁定）
+const MAX_LOGIN_FAILS = 3;
+function clientIp(req) {
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+}
+function loginFailRow(ip) { return db.prepare('SELECT * FROM admin_login_fail WHERE ip=?').get(ip); }
+function isLoginLocked(ip) { const r = loginFailRow(ip); return !!(r && r.locked_at); }
+function recordLoginFail(ip) {
+  const now = Math.floor(Date.now() / 1000);
+  const r = loginFailRow(ip);
+  if (!r) {
+    const locked = MAX_LOGIN_FAILS <= 1 ? now : null;
+    db.prepare('INSERT INTO admin_login_fail(ip,fails,first_at,last_at,locked_at) VALUES(?,1,?,?,?)').run(ip, now, now, locked);
+    return { fails: 1, locked: !!locked };
+  }
+  const fails = (r.fails || 0) + 1;
+  const locked = r.locked_at || (fails >= MAX_LOGIN_FAILS ? now : null);
+  db.prepare('UPDATE admin_login_fail SET fails=?, last_at=?, locked_at=? WHERE ip=?').run(fails, now, locked, ip);
+  return { fails, locked: !!locked };
+}
+function clearLoginFail(ip) { db.prepare('DELETE FROM admin_login_fail WHERE ip=?').run(ip); }
+
 function requireAuth(req, res, next) {
   const token = (req.headers['authorization'] || '').replace(/^Bearer /, '') || req.cookies?.wharf_session || req.query.session;
   if (token && sessions.has(token) && sessions.get(token) > Date.now()) return next();
@@ -46,8 +70,25 @@ function login(password) {
 }
 
 router.post('/login', (req, res) => {
+  const ip = clientIp(req);
+  if (isLoginLocked(ip)) {
+    return res.status(423).json({
+      error: 'locked',
+      message: `来源 ${ip} 因多次密码错误已被永久锁定；在服务器执行 node scripts/unlock-admin.js ${ip} 解锁`,
+    });
+  }
   const token = login(req.body?.password);
-  if (!token) return res.status(401).json({ error: 'wrong password' });
+  if (!token) {
+    const st = recordLoginFail(ip);
+    if (st.locked) {
+      return res.status(423).json({
+        error: 'locked',
+        message: `密码错误已达 ${MAX_LOGIN_FAILS} 次，来源 ${ip} 已永久锁定；在服务器执行 node scripts/unlock-admin.js ${ip} 解锁`,
+      });
+    }
+    return res.status(401).json({ error: 'wrong password', remaining: Math.max(0, MAX_LOGIN_FAILS - st.fails) });
+  }
+  clearLoginFail(ip);
   res.json({ token });
 });
 router.post('/logout', (req, res) => { const t = (req.headers['authorization'] || '').replace(/^Bearer /, ''); sessions.delete(t); res.json({ ok: true }); });
@@ -727,7 +768,10 @@ router.delete('/import-exclusions', (req, res) => {
 // ---------- docs (文档教程页) ----------
 router.get('/docs', (req, res) => {
   const port = config.port;
-  const base = `http://localhost:${port}`;
+  // 用实际访问地址，否则远程打开后台时话术里全是 localhost，复制出去不能用
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || `localhost:${port}`).split(',')[0].trim();
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const base = `${proto}://${host}`;
   const keys = db.prepare('SELECT name FROM apikeys WHERE enabled=1 LIMIT 3').all().map(k => k.name || '(未命名)');
   const enabledModels = modelsCore.listEnabledModelNames();
   const virtuals = modelsCore.listVirtualModels().filter(v => v.enabled);

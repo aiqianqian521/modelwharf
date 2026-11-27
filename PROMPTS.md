@@ -384,3 +384,106 @@ env_key = "MODELWHARF_API_KEY"
 no healthy account → 服务器侧账号池问题，联系服务器管理员
 【禁止】不要尝试访问服务器的 /admin；不要把 Key 写入项目仓库
 ```
+
+---
+
+## P8 · 云端代理池（公网部署，与 WebUI「接入话术」页同步）
+
+> 后台 `/admin` → 左侧「接入话术」页，地址和模型名会按你当前访问的地址**自动填充**，
+> 是本文档的权威版本；下面是不便打开后台时使用的离线版。
+
+### P8-a 客户端接入（任意主机使用云端池）
+
+```text
+【任务】把本机 Agent 工具接到云端模型网关，统一使用 agent-main。
+【网关】http://<SERVER_IP>:8317
+【我的专用 Key】<KEY>（只放行 agent-main）
+
+【Claude Code】用户级 settings.json 的 env：
+  ANTHROPIC_BASE_URL=http://<SERVER_IP>:8317
+  ANTHROPIC_AUTH_TOKEN=<KEY>
+  ANTHROPIC_MODEL=agent-main
+  （必须显式设 ANTHROPIC_MODEL，否则会请求 claude-* 模型名导致 404）
+
+【Codex CLI】config.toml：
+  model_provider="modelwharf" / model="agent-main"
+  [model_providers.modelwharf] base_url="http://<SERVER_IP>:8317/v1" env_key="MODELWHARF_API_KEY"
+  环境变量 MODELWHARF_API_KEY=<KEY>
+
+【WorkBuddy / Cursor / Cline】自定义模型：http://<SERVER_IP>:8317/v1，Key <KEY>，模型 agent-main，勾工具调用
+【MCP】URL http://<SERVER_IP>:8317/mcp，Header Authorization: Bearer <KEY>
+
+【验证】
+1) GET /v1/models 带 Key → 200
+2) POST /v1/chat/completions {"model":"agent-main","messages":[{"role":"user","content":"只回复OK"}]} → 200
+3) 启动工具发「只回复OK」
+
+【排错】
+超时 → 安全组/防火墙未放行 8317
+401 → Key 错或被停用
+403 → 该 Key 白名单不含所请求模型
+404 → 模型名错或 agent-main 未创建
+503 → 服务器池内账号全部冷却/失效
+423 → 这是管理后台登录锁定，客户端不应访问 /admin
+```
+
+### P8-b 账号贡献（把其他主机的额度加入云端池）
+
+```text
+【任务】把本机 Trae / WorkBuddy 账号额度加入云端代理池（数据源，不是消费方）。
+【云端】http://<SERVER_IP>:8317 ，后台密码 <ADMIN_PWD>
+
+【前提】网关无法远程扫描其他主机的本地凭证；必须由凭证所有者导出后 POST：
+1) POST /admin/api/login {"password":"<ADMIN_PWD>"} → token
+
+【Trae】用户提供 token / refreshToken / userId：
+POST /admin/api/accounts
+{"provider_id":"trae","name":"<主机标识>-trae",
+ "credentials":{"token":"...","refreshToken":"...","userId":"...","region":"cn"},
+ "priority":20,"max_concurrency":3}
+
+【WorkBuddy · 做法 A（OAuth，推荐）】
+POST /admin/api/providers/workbuddy/oauth/start → {"state","authUrl"}
+用户浏览器打开 authUrl 登录确认
+POST /admin/api/providers/workbuddy/oauth/poll {"state":"<state>"}
+每 3s 一次最多 5 分钟；pending=false 且 account_id 存在即成功
+
+【WorkBuddy · 做法 B（抓包）】
+F12 → copilot.tencent.com 任一请求 → 复制 Authorization: Bearer <token>、可选 X-Device-Token
+POST /admin/api/accounts {"provider_id":"workbuddy","name":"<主机标识>-wb",
+ "credentials":{"token":"...","deviceToken":"...","region":"cn"},"priority":30,"max_concurrency":3}
+
+【统一验证】POST /admin/api/refresh-models-all → GET /admin/api/accounts 新账号 active 且 model_count>0
+→ POST /v1/chat/completions 用 agent-main 返回 200
+
+【状态判读】active 可用 / cooling 临时冷却自动恢复 / banned 额度耗尽(14018) / invalid 需重授权
+
+【三条硬约束】
+1) refreshToken 只能一处持有：导入云端后停用源端，否则互相顶掉变 invalid
+2) 复制不扩容：容量 = 各独立账号额度之和，不是无限 token
+3) 签到是每日一次幂等小额补给
+```
+
+### P8-c 服务端发 Key / 建统一模型 / 解锁
+
+```text
+【发 Key】POST /admin/api/apikeys
+{"name":"<主机标识>","allowed_models":"agent-main","rpm_limit":0,"daily_limit":0}
+注意：rpm_limit / daily_limit 当前版本不生效，真正的控制是 allowed_models
+
+【统一模型】POST /admin/api/virtual-models
+{"public_name":"agent-main","strategy":"priority","targets":[
+  {"provider_id":"trae","public_name":"glm-5.3","priority":10},
+  {"provider_id":"workbuddy","public_name":"glm-5.3","priority":20}
+]}
+
+【登录锁定】同 IP 连错 3 次永久锁定，返回 423，重启不失效：
+  node scripts/unlock-admin.js --list
+  node scripts/unlock-admin.js <IP>
+  node scripts/unlock-admin.js
+
+【安全边界】
+- 一个 Key 都没创建时网关为开放模式，务必先建 Key
+- 不要共享 data/wharf.db（内含明文 token）
+- 公网请加 HTTPS 反代；/admin 建议收敛来源 IP
+```
