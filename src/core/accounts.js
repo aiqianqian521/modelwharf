@@ -208,7 +208,13 @@ function setupInvalidRecovery() {
       rows = db.prepare("SELECT * FROM accounts WHERE status='invalid' AND enabled=1").all();
     } catch (e) { return logger.warn(`[invalid-recovery] query failed: ${e.message}`); }
     for (const row of rows) {
-      const account = rowToAccount(row);
+      // rowToAccount 会 JSON.parse(credentials)：坏数据若在此抛出，async tick 的
+      // rejected promise 在 Node 15+ 默认会结束整个进程。单行兜底，跳过坏账号即可。
+      let account;
+      try { account = rowToAccount(row); } catch (e) {
+        logger.warn(`[invalid-recovery] skip account #${row.id}: bad credentials (${e.message})`);
+        continue;
+      }
       const plugin = registry.get(account.provider_id);
       if (!plugin || typeof plugin.refreshToken !== 'function') continue;
       if (!account.credentials || !account.credentials.refreshToken) continue;
