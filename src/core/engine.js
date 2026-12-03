@@ -231,21 +231,65 @@ async function runSingle(opts, model, onEvent, onUsage, started, usagePublicMode
   const { reasoning: _reasoning, ...safeParams } = opts.params || {};
 
   accounts.acquire(account.id);
-  let usage = null;
   try {
-    for await (const data of plugin.chat({
-      account,
-      upstreamModel,
-      messages: opts.messages,
-      tools: opts.tools,
-      params: { ...safeParams, ...extraParams },
-      signal: opts.signal,
-      onUsage: (u) => { usage = usage || {}; Object.assign(usage, u); },
-    })) {
-      const keep = onEvent(data);
-      if (!keep) break;
+    let usage = null;
+    let attemptErr = null;
+    // On a 401/403, refresh the account's token once and replay with the same
+    // account. Only providers exposing refreshToken() are eligible; the rest
+    // fall straight through to reportFailure (which marks them invalid).
+    for (let attempt = 0; attempt < 2; attempt++) {
+      usage = null;
+      attemptErr = null;
+      try {
+        for await (const data of plugin.chat({
+          account,
+          upstreamModel,
+          messages: opts.messages,
+          tools: opts.tools,
+          params: { ...safeParams, ...extraParams },
+          signal: opts.signal,
+          onUsage: (u) => { usage = usage || {}; Object.assign(usage, u); },
+        })) {
+          const keep = onEvent(data);
+          if (!keep) break;
+        }
+        if (usage && onUsage) onUsage(usage);
+        break; // success
+      } catch (err) {
+        attemptErr = err;
+        const isAuthErr = err && (err.status === 401 || err.status === 403);
+        const canRetry = isAuthErr && attempt === 0 && typeof plugin.refreshToken === 'function';
+        if (!canRetry) break;
+        try {
+          const rr = await plugin.refreshToken(account);
+          if (!rr || !rr.ok) {
+            logger.warn(`chat 401 on account#${account.id}(${model.provider_id}); refresh failed (${(rr && rr.error) || 'n/a'}), giving up`);
+            break;
+          }
+          logger.info(`chat 401 on account#${account.id}(${model.provider_id}); token refreshed, retrying once`);
+          continue; // replay the same account with the refreshed token
+        } catch (e) {
+          logger.warn(`chat 401 refresh threw on account#${account.id}: ${e.message}`);
+          break;
+        }
+      }
     }
-    if (usage && onUsage) onUsage(usage);
+    if (attemptErr) {
+      const latency = Date.now() - started;
+      const rawStatus = attemptErr.status || 502;
+      // 上游把上下文超限/工具历史不匹配包在 5xx 里时回 400（客户端请求问题，不是网关/账号故障）
+      const status = rawStatus >= 500 && isContextOrToolRequestError(attemptErr) ? 400 : rawStatus;
+      accounts.reportFailure(account.id, attemptErr);
+      models.recordUsage({
+        apikeyId: opts.apikeyId, providerId: model.provider_id, accountId: account.id,
+        publicModel: usagePublicModel, upstreamModel,
+        inputTokens: usage?.input_tokens || 0, outputTokens: usage?.output_tokens || 0,
+        credits: usage?.credits || 0, multiplier: model.multiplier || 1,
+        latencyMs: latency, status, error: attemptErr.message, source: opts.source,
+      });
+      logger.error(`chat failed [${model.provider_id}/${upstreamModel}] via account#${account.id}: ${attemptErr.message}`);
+      throw new UpstreamError(status >= 400 && status < 600 ? status : 502, attemptErr.message, attemptErr.upstream);
+    }
     accounts.reportSuccess(account.id);
     const latency = Date.now() - started;
     models.recordUsage({
@@ -256,21 +300,6 @@ async function runSingle(opts, model, onEvent, onUsage, started, usagePublicMode
       latencyMs: latency, status: 200, source: opts.source,
     });
     return { latencyMs: latency, account, model, usage };
-  } catch (err) {
-    const latency = Date.now() - started;
-    const rawStatus = err.status || 502;
-    // 上游把上下文超限/工具历史不匹配包在 5xx 里时回 400（客户端请求问题，不是网关/账号故障）
-    const status = rawStatus >= 500 && isContextOrToolRequestError(err) ? 400 : rawStatus;
-    accounts.reportFailure(account.id, err);
-    models.recordUsage({
-      apikeyId: opts.apikeyId, providerId: model.provider_id, accountId: account.id,
-      publicModel: usagePublicModel, upstreamModel,
-      inputTokens: usage?.input_tokens || 0, outputTokens: usage?.output_tokens || 0,
-      credits: usage?.credits || 0, multiplier: model.multiplier || 1,
-      latencyMs: latency, status, error: err.message, source: opts.source,
-    });
-    logger.error(`chat failed [${model.provider_id}/${upstreamModel}] via account#${account.id}: ${err.message}`);
-    throw new UpstreamError(status >= 400 && status < 600 ? status : 502, err.message, err.upstream);
   } finally {
     accounts.release(account.id);
   }

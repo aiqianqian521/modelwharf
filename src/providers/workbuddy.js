@@ -17,6 +17,24 @@ const { sseParse } = require('../utils/sse');
 const billing = require('./_workbuddy_billing');
 const crypto = require('crypto');
 
+/** Normalize any timestamp representation to ms since epoch (Date | number s/ms | ISO string).
+ *  Returns 0 if unparseable. Guards against expiresAt stored as a non-number string. */
+function toEpochMs(v) {
+  if (v === null || v === undefined || v === '') return 0;
+  if (v instanceof Date) return isFinite(v.getTime()) ? v.getTime() : 0;
+  if (typeof v === 'number') {
+    if (!isFinite(v)) return 0;
+    return v < 1e12 ? v * 1000 : v;
+  }
+  if (typeof v === 'string') {
+    const n = Date.parse(v);
+    if (!isNaN(n)) return n;
+    const num = Number(v);
+    if (!isNaN(num)) return num < 1e12 ? num * 1000 : num;
+  }
+  return 0;
+}
+
 const CN_BASE = 'https://copilot.tencent.com';
 const INTL_BASE = 'https://www.workbuddy.ai';
 const CN_PORTAL = 'https://www.codebuddy.cn';
@@ -65,25 +83,25 @@ function headers(account, extra = {}) {
   return h;
 }
 
-async function ensureToken(account) {
+async function ensureToken(account, { force = false } = {}) {
   const c = account.credentials;
-  const exp = c.expiresAt || 0;
-  if (c.refreshToken && exp && Date.now() > exp - 10 * 60 * 1000) {
-    logger.info(`workbuddy[${account.name}] refreshing token`);
-    const r = await httpJson(`${base(account)}/v2/plugin/auth/token/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Refresh-Token': c.refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'User-Agent': 'WorkBuddy/5.5.4' },
-      body: {},
-    });
-    if (r.status === 200 && r.json?.accessToken) {
-      c.token = r.json.accessToken;
-      c.refreshToken = r.json.refreshToken || c.refreshToken;
-      c.expiresAt = Date.now() + (r.json.expiresIn || 3600) * 1000;
-      const { db } = require('../store');
-      db.prepare('UPDATE accounts SET credentials=? WHERE id=?').run(JSON.stringify(c), account.id);
-    } else {
-      throw Object.assign(new Error(`workbuddy refresh failed: ${r.status}`), { status: 401 });
-    }
+  const expMs = toEpochMs(c.expiresAt);
+  const needsRefresh = force || (!!c.refreshToken && expMs > 0 && Date.now() > expMs - 10 * 60 * 1000);
+  if (!needsRefresh) return c.token;
+  logger.info(`workbuddy[${account.name}] refreshing token${force ? ' (forced)' : ''}`);
+  const r = await httpJson(`${base(account)}/v2/plugin/auth/token/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Refresh-Token': c.refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'User-Agent': 'WorkBuddy/5.5.4' },
+    body: {},
+  });
+  if (r.status === 200 && r.json?.accessToken) {
+    c.token = r.json.accessToken;
+    c.refreshToken = r.json.refreshToken || c.refreshToken;
+    c.expiresAt = Date.now() + (r.json.expiresIn || 3600) * 1000;
+    const { db } = require('../store');
+    db.prepare('UPDATE accounts SET credentials=? WHERE id=?').run(JSON.stringify(c), account.id);
+  } else {
+    throw Object.assign(new Error(`workbuddy refresh failed: ${r.status}`), { status: 401 });
   }
   return c.token;
 }
@@ -132,6 +150,16 @@ module.exports = {
     { name: 'deviceToken', label: 'X-Device-Token（可选，风控需要时填）', secret: true },
   ],
   docs: '从本机 %LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\*.info 读取（国际版客户端的文件是 workbuddy-desktop-ai.info，请用 workbuddyintl 通道；新版本若为 $wbEncrypted 加密信封则需手动抓包取 token）；或登录网页版后从请求头复制 Authorization。',
+
+  /** Force-refresh the access token (engine 401 retry + invalid-recovery timer). */
+  async refreshToken(account) {
+    try {
+      await ensureToken(account, { force: true });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  },
 
   /** parse /v3/config into the true online catalog: rates, tags, ctx, vision */
   async fetchConfigCatalog(account) {

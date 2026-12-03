@@ -7,6 +7,7 @@
 const { db } = require('../store');
 const logger = require('../logger');
 const { isRequestError } = require('./upstream-errors');
+const registry = require('./registry');
 
 const inflight = new Map();   // accountId -> count
 const cooldown = new Map();   // accountId -> unlock timestamp
@@ -190,4 +191,41 @@ function setAccountStatus(id, status, message) {
   db.prepare('UPDATE accounts SET status=?, status_message=? WHERE id=?').run(status, message || null, id);
 }
 
-module.exports = { listAccounts, getAccount, findByIdentity, mappedAccountIds, accountServesModel, aliasSlug, aliasMap, findByAlias, hasHealthyAccount, pickAccount, acquire, release, reportFailure, reportSuccess, setAccountStatus };
+let recoveryTimer = null;
+const RECOVERY_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟自愈一轮
+
+/** Revive 'invalid' accounts. A 401 marks an account invalid, and candidatesFor()
+ *  then excludes it — so it can never be picked again to reportSuccess and recover.
+ *  Without this timer a transient token expiry permanently kills the account.
+ *  Every tick we force-refresh each invalid account's token; on success flip it
+ *  back to active. Providers without a refreshToken() method (or accounts without
+ *  a refreshToken) are skipped. */
+function setupInvalidRecovery() {
+  if (recoveryTimer) return;
+  const tick = async () => {
+    let rows = [];
+    try {
+      rows = db.prepare("SELECT * FROM accounts WHERE status='invalid' AND enabled=1").all();
+    } catch (e) { return logger.warn(`[invalid-recovery] query failed: ${e.message}`); }
+    for (const row of rows) {
+      const account = rowToAccount(row);
+      const plugin = registry.get(account.provider_id);
+      if (!plugin || typeof plugin.refreshToken !== 'function') continue;
+      if (!account.credentials || !account.credentials.refreshToken) continue;
+      try {
+        const r = await plugin.refreshToken(account);
+        if (r && r.ok) {
+          db.prepare("UPDATE accounts SET status='active', status_message=NULL WHERE id=?").run(account.id);
+          logger.info(`[invalid-recovery] revived account #${account.id} (${account.provider_id}/${account.name})`);
+        }
+      } catch (e) {
+        logger.warn(`[invalid-recovery] account #${account.id} (${account.provider_id}) refresh failed: ${e.message}`);
+      }
+    }
+  };
+  recoveryTimer = setInterval(tick, RECOVERY_INTERVAL_MS);
+  setTimeout(tick, 30 * 1000); // first pass 30s after start, so a revived account is usable quickly
+  logger.info(`[invalid-recovery] scheduled every ${RECOVERY_INTERVAL_MS / 60000} min`);
+}
+
+module.exports = { listAccounts, getAccount, findByIdentity, mappedAccountIds, accountServesModel, aliasSlug, aliasMap, findByAlias, hasHealthyAccount, pickAccount, acquire, release, reportFailure, reportSuccess, setAccountStatus, setupInvalidRecovery };

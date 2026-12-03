@@ -20,6 +20,27 @@ const { DSMLStreamFilter, newToolCallId, dsmlToolDoc, mapToolMessage } = require
 const crypto = require('crypto');
 const path = require('path');
 
+/** Normalize any timestamp representation to ms since epoch.
+ *  Accepts Date | number (auto seconds-vs-ms) | ISO/date string. Returns 0 if unparseable.
+ *  Fixes the legacy bug where expiresAt was stored as an ISO string and
+ *  `Date.now() > exp - N` silently evaluated `string - number = NaN` (false),
+ *  so the refresh branch never fired and tokens silently expired. */
+function toEpochMs(v) {
+  if (v === null || v === undefined || v === '') return 0;
+  if (v instanceof Date) return isFinite(v.getTime()) ? v.getTime() : 0;
+  if (typeof v === 'number') {
+    if (!isFinite(v)) return 0;
+    return v < 1e12 ? v * 1000 : v;   // <1e12 => seconds (10-digit), else ms (13-digit)
+  }
+  if (typeof v === 'string') {
+    const n = Date.parse(v);
+    if (!isNaN(n)) return n;
+    const num = Number(v);
+    if (!isNaN(num)) return num < 1e12 ? num * 1000 : num;
+  }
+  return 0;
+}
+
 // ---- local storage decryption (format reverse-engineered by Trae2api-cn) ----
 const SALT_A = Buffer.from([82,9,106,213,48,54,165,56,191,64,163,158,129,243,215,251,124,227,57,130,155,47,255,135,52,142,67,68,196,222,233,203,84,123,148,50,166,194,35,61,238,76,149,11,66,250,195,78,8,46,161,102,40,217,36,178,118,91,162,73,109,139,209,37]);
 const SALT_B = Buffer.from([31,221,168,51,136,7,199,49,177,18,16,89,39,128,236,95,96,81,127,169,25,181,74,13,45,229,122,159,147,201,156,239,160,224,59,77,174,42,245,176,200,235,187,60,131,83,153,97,23,43,4,126,186,119,214,38,225,105,20,99,85,33,12,125]);
@@ -105,30 +126,33 @@ function ideHeaders(account, extra = {}) {
   };
 }
 
-async function ensureToken(account) {
+// Trae JWT TTL ≈ 14 days; refresh 1 day ahead so an idle service doesn't miss
+// the (previously 5-minute) refresh window and let the token expire mid-flight.
+const REFRESH_AHEAD_MS = 24 * 60 * 60 * 1000;
+
+async function ensureToken(account, { force = false } = {}) {
   const c = account.credentials;
-  // refresh if expired within 5 min and refreshToken available
-  const exp = c.expiresAt || 0;
-  if (c.refreshToken && exp && Date.now() > exp - 5 * 60 * 1000) {
-    logger.info(`trae[${account.name}] refreshing token`);
-    const region = c.region === 'intl' ? INTL : CN;
-    const r = await httpJson(`${region.oauth}/cloudide/api/v3/trae/oauth/ExchangeToken`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Trae/0.1.52' },
-      body: { ClientID: c.clientId || 'en1oxy7wnw8j9n', RefreshToken: c.refreshToken, ClientSecret: '-', UserID: String(c.uid || '') },
-    });
-    if (r.status === 200 && r.json?.Result?.Token) {
-      const res = r.json.Result;
-      c.token = res.Token;
-      c.expiresAt = res.TokenExpireAt || (Date.now() + (res.TokenExpireDuration || 3600) * 1000);
-      c.refreshToken = res.RefreshToken || c.refreshToken;
-      // persist back into db
-      const { db } = require('../store');
-      db.prepare('UPDATE accounts SET credentials=? WHERE id=?').run(JSON.stringify(c), account.id);
-      logger.info(`trae[${account.name}] token refreshed`);
-    } else {
-      throw Object.assign(new Error(`token refresh failed: ${r.status}`), { status: 401 });
-    }
+  const expMs = toEpochMs(c.expiresAt);
+  const needsRefresh = force || (!!c.refreshToken && expMs > 0 && Date.now() > expMs - REFRESH_AHEAD_MS);
+  if (!needsRefresh) return c.token;
+  logger.info(`trae[${account.name}] refreshing token${force ? ' (forced)' : ''}`);
+  const region = c.region === 'intl' ? INTL : CN;
+  const r = await httpJson(`${region.oauth}/cloudide/api/v3/trae/oauth/ExchangeToken`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'Trae/0.1.52' },
+    body: { ClientID: c.clientId || 'en1oxy7wnw8j9n', RefreshToken: c.refreshToken, ClientSecret: '-', UserID: String(c.uid || '') },
+  });
+  if (r.status === 200 && r.json?.Result?.Token) {
+    const res = r.json.Result;
+    c.token = res.Token;
+    c.expiresAt = toEpochMs(res.TokenExpireAt) || (Date.now() + (Number(res.TokenExpireDuration) || 3600) * 1000);
+    c.refreshToken = res.RefreshToken || c.refreshToken;
+    // persist back into db
+    const { db } = require('../store');
+    db.prepare('UPDATE accounts SET credentials=? WHERE id=?').run(JSON.stringify(c), account.id);
+    logger.info(`trae[${account.name}] token refreshed`);
+  } else {
+    throw Object.assign(new Error(`token refresh failed: ${r.status}`), { status: 401 });
   }
   return c.token;
 }
@@ -152,6 +176,7 @@ module.exports = {
   credFields: [
     { name: 'token', label: 'Access Token (Cloud-IDE-JWT)', required: true, secret: true, placeholder: 'eyJhbGci…' },
     { name: 'refreshToken', label: 'Refresh Token（可选，用于自动续期）', secret: true },
+    { name: 'clientId', label: 'Client ID（可选，续期必需；留空用默认值）', placeholder: 'en1oxy7wnw8j9n' },
     { name: 'region', label: '区域', placeholder: 'cn 或 intl（默认 cn）' },
     { name: 'uid', label: 'UID（可选）' },
   ],
@@ -227,6 +252,18 @@ module.exports = {
       replace: true,
       source: 'get_detail_param',
     };
+  },
+
+  /** Force-refresh the access token. Called by the engine on a 401 (retry-once)
+   *  and by the invalid-account recovery timer. Persists new creds to DB.
+   *  Returns {ok:true} on success, {ok:false,error} otherwise. */
+  async refreshToken(account) {
+    try {
+      await ensureToken(account, { force: true });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
   },
 
   async checkAccount(account) {
@@ -453,7 +490,8 @@ module.exports = {
               token,
               refreshToken: auth.refreshToken || null,
               uid: auth.userId || auth.userID || auth.uid || null,
-              expiresAt: auth.expiredAt || auth.TokenExpireAt || null,
+              clientId: auth.clientId || auth.ClientID || auth.appId || null,
+              expiresAt: toEpochMs(auth.expiredAt || auth.TokenExpireAt) || null,
               region,
             },
           });

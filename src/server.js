@@ -5,6 +5,7 @@ const fs = require('fs');
 const config = require('./config');
 const logger = require('./logger');
 const registry = require('./core/registry');
+const accounts = require('./core/accounts');
 const openaiRoutes = require('./routes/openai');
 const anthropicRoutes = require('./routes/anthropic');
 const responsesRoutes = require('./routes/responses');
@@ -121,6 +122,7 @@ async function start() {
     return null;
   }
   registry.loadAll();
+  accounts.setupInvalidRecovery?.();  // 自愈：定期刷新 invalid 账号的 token，成功则复活
   adminRoutes.setupAutoRefresh?.();
   adminRoutes.setupCheckin?.();   // 自动签到调度（默认每日 09:00，启动补签）
   const server = app.listen(config.port, config.host, () => {
